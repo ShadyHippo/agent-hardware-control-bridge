@@ -7,15 +7,17 @@
 set -u
 BASE=${BASE:-http://127.0.0.1:9000}
 DEV=${DEV:-sr0}
+HDR="X-Optical-Token: ${OPTICAL_TOKEN:-}"
 fail=0
 
 check() { # method path [body]
     m=$1; p=$2; b=${3:-}
     if [ "$m" = GET ]; then
-        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$BASE$p")
+        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 \
+               -H "$HDR" "$BASE$p")
     else
         code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 \
-               -XPOST "$BASE$p" -d "${b:-{\}}")
+               -H "$HDR" -XPOST "$BASE$p" -d "${b:-{\}}")
     fi
     if [ "$code" = "000" ] || [ -z "$code" ]; then
         printf 'FAIL %-6s %-34s closed connection\n' "$m" "$p"
@@ -25,7 +27,9 @@ check() { # method path [body]
     fi
 }
 
-for p in /health /audit /drives; do check GET "$p"; done
+for p in /health /audit /drives /gpu/status; do check GET "$p"; done
+# POST /gpu/reset is deliberately not in smoke.sh: it resets real hardware.
+# Test it explicitly when a GPU reset is intended.
 for p in "" /disc /identity /health /profiles /speed; do
     check GET "/drive/$DEV$p"
 done

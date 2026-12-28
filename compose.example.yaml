@@ -1,4 +1,5 @@
-# optical-control - tray, spindle speed, and USB reset for the optical drives.
+# optical-control - small safe hardware API for the optical drives and the
+# Intel Arc B580 (fixed GPU wedge reset).
 #
 # Copy to compose.yaml (gitignored), then:
 #     docker compose up -d
@@ -21,10 +22,15 @@ services:
     # devices (major 11) and usbfs (char 189). Array disks, the boot flash and
     # pooled devices are all major 8 and are refused by the kernel.
     #
-    # The service additionally refuses any path that is not /dev/srN with
-    # major 11, so a bad request fails with a clear message instead of EPERM.
+    # For GPU reset the service needs writes to exactly two sysfs directories:
+    # unbind/bind on the xe driver and reset_subordinate on the B580's CPU root
+    # port. Bind-mount only those two; the rest of /sys stays read-only.
+    # If a scoped sysfs bind is rejected on your Docker/Unraid version,
+    # replace the two sysfs lines with "/sys:/sys:rw".
     volumes:
       - "/dev:/dev"
+      - "/sys/bus/pci/drivers/xe:/sys/bus/pci/drivers/xe:rw"
+      - "/sys/bus/pci/devices/0000:00:03.1:/sys/bus/pci/devices/0000:00:03.1:rw"
 
     device_cgroup_rules:
       - "b 11:* rwm"     # optical block devices only
@@ -33,14 +39,21 @@ services:
     cap_add:
       - SYS_RAWIO        # raw SCSI to the devices above; without it the kernel
                          # may refuse START STOP UNIT / SET CD SPEED
+      - SYS_ADMIN        # reset_subordinate_store() checks CAP_SYS_ADMIN
 
     environment:
-      # Shared secret; send it as the X-Optical-Token header.
-      # Leave empty for no auth (internal network only).
+      # Shared secret; send it as the X-Optical-Token header. REQUIRED for
+      # POST /gpu/reset (fail-closed: 503 auth_required when empty). When set,
+      # every endpoint requires it.
       OPTICAL_TOKEN: "${OPTICAL_TOKEN:-}"
       # Optional pin. Empty = auto-discover /dev/sr* on every request, which
       # is what you want if you might add drives.
       DRIVES: "${DRIVES:-}"
+      # Fixed GPU reset target (defaults are the B580 on 0000:00:03.1).
+      GPU_BDF: "${GPU_BDF:-0000:0a:00.0}"
+      GPU_ROOT_PORT: "${GPU_ROOT_PORT:-0000:00:03.1}"
+      GPU_RESET_COOLDOWN: "${GPU_RESET_COOLDOWN:-60}"
+      GPU_RESET_TIMEOUT: "${GPU_RESET_TIMEOUT:-90}"
 
     security_opt:
       - no-new-privileges:true

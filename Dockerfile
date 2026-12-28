@@ -14,6 +14,6 @@ ENV PORT=9000
 
 EXPOSE 9000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
-  CMD python3 -c "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9000/health',timeout=2).status==200 else 1)"
+  CMD python3 -c "import os,urllib.request,sys; r=urllib.request.Request('http://127.0.0.1:9000/health'); t=os.environ.get('OPTICAL_TOKEN',''); t and r.add_header('X-Optical-Token',t); sys.exit(0 if urllib.request.urlopen(r,timeout=2).status==200 else 1)"
 
 CMD ["python3", "-u", "/app/server.py"]
