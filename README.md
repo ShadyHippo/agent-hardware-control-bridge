@@ -205,11 +205,22 @@ API is asked to do. `SYS_RAWIO` is granted for raw SCSI to those devices and
 path mounts beyond the two sysfs directories below, and `read_only: true`.
 
 For the GPU reset endpoint the compose file binds only the two sysfs
-directories that need writes:
+directories that need writes. Use the long volume syntax — the PCI address
+contains colons, which the short `src:dst:rw` form cannot parse:
 
-```
-/sys/bus/pci/drivers/xe:/sys/bus/pci/drivers/xe:rw
-/sys/bus/pci/devices/0000:00:03.1:/sys/bus/pci/devices/0000:00:03.1:rw
+```yaml
+    volumes:
+      - type: bind
+        source: /dev
+        target: /dev
+      - type: bind
+        source: /sys/bus/pci/drivers/xe
+        target: /sys/bus/pci/drivers/xe
+        read_only: false
+      - type: bind
+        source: /sys/bus/pci/devices/0000:00:03.1
+        target: /sys/bus/pci/devices/0000:00:03.1
+        read_only: false
 ```
 
 The rest of `/sys` stays the container's normal read-only view, which is enough

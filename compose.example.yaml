@@ -28,9 +28,19 @@ services:
     # If a scoped sysfs bind is rejected on your Docker/Unraid version,
     # replace the two sysfs lines with "/sys:/sys:rw".
     volumes:
-      - "/dev:/dev"
-      - "/sys/bus/pci/drivers/xe:/sys/bus/pci/drivers/xe:rw"
-      - "/sys/bus/pci/devices/0000:00:03.1:/sys/bus/pci/devices/0000:00:03.1:rw"
+      - type: bind
+        source: /dev
+        target: /dev
+      # Long syntax is required here: the PCI BDF contains colons, which the
+      # short "src:dst:mode" form cannot parse.
+      - type: bind
+        source: /sys/bus/pci/drivers/xe
+        target: /sys/bus/pci/drivers/xe
+        read_only: false
+      - type: bind
+        source: /sys/bus/pci/devices/0000:00:03.1
+        target: /sys/bus/pci/devices/0000:00:03.1
+        read_only: false
 
     device_cgroup_rules:
       - "b 11:* rwm"     # optical block devices only
