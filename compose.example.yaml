@@ -1,17 +1,17 @@
-# optical-control - small safe hardware API for the optical drives and the
-# Intel Arc B580 (fixed GPU wedge reset).
+# agent-hardware-control-bridge - small safe hardware API for the optical
+# drives and the Intel Arc B580 (fixed GPU wedge reset).
 #
 # Copy to compose.yaml (gitignored), then:
 #     docker compose up -d
 #
 # Reachable from other containers on the same Docker network as
-# http://optical-control:9000 - no published ports.
+# http://agent-hardware-control-bridge:9000 - no published ports.
 
 services:
-  optical-control:
-    image: ghcr.io/shadyhippo/optical-control:latest
+  agent-hardware-control-bridge:
+    image: ghcr.io/shadyhippo/agent-hardware-control-bridge:latest
     build: .
-    container_name: optical-control
+    container_name: agent-hardware-control-bridge
     restart: unless-stopped
 
     # --- what it may touch -------------------------------------------------

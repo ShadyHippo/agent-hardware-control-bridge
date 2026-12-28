@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-optical-control - a deliberately tiny safe hardware API: optical drives plus
-one fixed recovery action for the Intel Arc B580.
+agent-hardware-control-bridge - a deliberately tiny safe hardware API: optical
+drives plus one fixed recovery action for the Intel Arc B580.
 
 Optical drives (only block devices with major 11 are ever opened):
   * open / close / cycle the tray   (SCSI START STOP UNIT, LoEj bit)
@@ -1105,7 +1105,7 @@ def resolve_dev(token):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "optical-control/1.0"
+    server_version = "agent-hardware-control-bridge/1.0"
 
     def log_message(self, fmt, *args):
         print("%s %s" % (self.address_string(), fmt % args), flush=True)
@@ -1389,8 +1389,8 @@ def main():
     if missing:
         raise SystemExit(f"missing handlers: {missing}")
     srv = ThreadingHTTPServer((LISTEN, PORT), Handler)
-    print(f"optical-control listening on {LISTEN}:{PORT} drives={drv()} "
-          f"auth={'on' if TOKEN else 'off'}", flush=True)
+    print(f"agent-hardware-control-bridge listening on {LISTEN}:{PORT} "
+          f"drives={drv()} auth={'on' if TOKEN else 'off'}", flush=True)
     try:
         st = gpu_status()
         if st.get("present") and not st.get("bound"):

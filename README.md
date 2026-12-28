@@ -1,4 +1,4 @@
-# optical-control (hardware-control)
+# agent-hardware-control-bridge
 
 A ~350-line stdlib HTTP service that gives an agent a small, fixed set of
 powers over the optical drives and the Intel Arc B580, and no others:
@@ -16,9 +16,13 @@ caller. The optical half never reads media data and never writes to a disc.
 The GPU half never takes a request-supplied path or command: the target PCI
 addresses are fixed by configuration.
 
-The service, container and image keep the `optical-control` name for
-compatibility; its scope is now the small safe hardware-admin API for this
-host.
+The service was previously named `optical-control`; it was renamed to
+`agent-hardware-control-bridge` when the fixed GPU recovery endpoint was added.
+The old GitHub repo URL and GHCR image (`ghcr.io/shadyhippo/optical-control`)
+may still resolve as a compatibility fallback, but new deployments should use
+`agent-hardware-control-bridge`. The token environment variable
+(`OPTICAL_TOKEN`) and header (`X-Optical-Token`) keep their original names for
+backward compatibility.
 
 ## Why it exists (optical drives)
 
@@ -137,7 +141,8 @@ Safety/lifecycle rules:
 ## API
 
 All responses are JSON. If `OPTICAL_TOKEN` is set, send it as the
-`X-Optical-Token: <token>` header.
+`X-Optical-Token: <token>` header (these legacy names are kept for
+compatibility with existing deployments).
 
 ```
 GET  /health                    liveness + configured drives
@@ -172,15 +177,15 @@ Presets (KB/s, the unit `SET CD SPEED` uses): `max`, `dvd2x`, `dvd4x`,
 ### Examples
 
 ```sh
-curl -s http://optical-control:9000/drives
-curl -s -XPOST http://optical-control:9000/drive/1/cycle
-curl -s -XPOST http://optical-control:9000/drive/1/speed -d '{"preset":"dvd4x"}'
-curl -s -XPOST http://optical-control:9000/drive/1/speed -d '{"kbps":9000}'
-curl -s http://optical-control:9000/drive/0/disc
+curl -s http://agent-hardware-control-bridge:9000/drives
+curl -s -XPOST http://agent-hardware-control-bridge:9000/drive/1/cycle
+curl -s -XPOST http://agent-hardware-control-bridge:9000/drive/1/speed -d '{"preset":"dvd4x"}'
+curl -s -XPOST http://agent-hardware-control-bridge:9000/drive/1/speed -d '{"kbps":9000}'
+curl -s http://agent-hardware-control-bridge:9000/drive/0/disc
 
-curl -s http://optical-control:9000/gpu/status
+curl -s http://agent-hardware-control-bridge:9000/gpu/status
 curl -s -XPOST -H "X-Optical-Token: $OPTICAL_TOKEN" \
-  http://optical-control:9000/gpu/reset
+  http://agent-hardware-control-bridge:9000/gpu/reset
 ```
 
 ## Permissions
@@ -237,8 +242,8 @@ the devices this container already has, nothing else.
 ## Building
 
 ```sh
-buildah bud -t ghcr.io/shadyhippo/optical-control:latest .
-buildah push ghcr.io/shadyhippo/optical-control:latest
+buildah bud -t ghcr.io/shadyhippo/agent-hardware-control-bridge:latest .
+buildah push ghcr.io/shadyhippo/agent-hardware-control-bridge:latest
 ```
 
 On the Unraid host, `docker compose up -d --build` works equally well.
