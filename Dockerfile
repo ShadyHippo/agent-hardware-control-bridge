@@ -1,5 +1,9 @@
 FROM python:3.12-alpine
 
+LABEL org.opencontainers.image.title="agent-hardware-control-bridge" \
+      org.opencontainers.image.source="https://github.com/ShadyHippo/agent-hardware-control-bridge" \
+      org.opencontainers.image.description="Small safe hardware API for optical drives and Intel Arc B580 GPU wedge reset"
+
 # Deliberately tiny: stdlib only, no compilers, no shells in the request path.
 WORKDIR /app
 COPY server.py /app/server.py
