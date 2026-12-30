@@ -41,6 +41,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # Optional pin: "DRIVES=/dev/sr0,/dev/sr1". Empty means "whatever /dev/sr*
 # exists right now", which is what you want when /dev is bind-mounted and
 # drives are added later.
+SERVICE = "agent-hardware-control-bridge"
+VERSION = "1.1.0"
+SCHEMA = "capabilities/v1"
+
 DRIVES = [d.strip() for d in os.environ.get("DRIVES", "").split(",")
           if d.strip()]
 LISTEN = os.environ.get("LISTEN", "0.0.0.0")
@@ -740,6 +744,17 @@ def _write_sysfs(path, value):
         os.close(fd)
 
 
+def _sysfs_writable(path):
+    """Probe that a sysfs attribute can be opened for writing without
+    writing to it. Catches read-only bind mounts before any hardware change."""
+    try:
+        fd = os.open(path, os.O_WRONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError as e:
+        return False, e
+    os.close(fd)
+    return True, None
+
+
 def _wait_until(pred, timeout, what):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -811,7 +826,7 @@ def _bind_with_retry(drvdir, devdir, timeout):
 def gpu_status():
     if not BDF_RE.match(GPU_BDF) or not BDF_RE.match(GPU_ROOT_PORT):
         raise ValueError("invalid GPU_BDF or GPU_ROOT_PORT")
-    devdir, _, rootdir = _gpu_devdirs()
+    devdir, drvdir, rootdir = _gpu_devdirs()
     now = time.monotonic()
     with _GPU_STATE_LOCK:
         stuck = _GPU_STUCK
@@ -842,6 +857,12 @@ def gpu_status():
     out["under_root_port"] = _under_root_port(devdir, rootdir)
     if out["under_root_port"]:
         out["root_port_other_drivers"] = _root_port_blockers(rootdir, devdir)
+    out["sysfs_writable"] = {
+        "unbind": _sysfs_writable(os.path.join(drvdir, "unbind"))[0],
+        "bind": _sysfs_writable(os.path.join(drvdir, "bind"))[0],
+        "reset_subordinate": _sysfs_writable(os.path.join(rootdir,
+                                                          "reset_subordinate"))[0],
+    }
     out["vendor"] = _read_attr(os.path.join(devdir, "vendor"))
     out["device"] = _read_attr(os.path.join(devdir, "device"))
     try:
@@ -882,6 +903,8 @@ def gpu_reset():
         devdir, drvdir, rootdir = _gpu_devdirs()
         steps = []
         attempted = False
+        unbound_by_us = False
+        reset_done = False
         with _GPU_STATE_LOCK:
             _GPU_STEPS = steps
             _GPU_RESET_STARTED = time.monotonic()
@@ -928,12 +951,26 @@ def gpu_reset():
                     "refusing reset: drivers bound below root port: " +
                     ", ".join(blockers), code="sibling_driver", steps=steps)
             reset_file = os.path.join(rootdir, "reset_subordinate")
-            if not os.path.exists(reset_file):
-                raise GpuRefused(f"missing {reset_file}", steps=steps)
+            unbind_file = os.path.join(drvdir, "unbind")
+            bind_file = os.path.join(drvdir, "bind")
+            for label, path in (
+                ("xe unbind", unbind_file),
+                ("xe bind", bind_file),
+                ("root-port reset_subordinate", reset_file),
+            ):
+                if not os.path.exists(path):
+                    raise GpuRefused(f"missing {label} {path}", steps=steps)
+                ok, err = _sysfs_writable(path)
+                if not ok:
+                    raise GpuRefused(
+                        f"refusing reset: {label} {path} is not writable "
+                        f"in the container: {err}", steps=steps)
+            was_bound = os.path.islink(os.path.join(devdir, "driver"))
             attempted = True
-            if os.path.islink(os.path.join(devdir, "driver")):
+            if was_bound:
                 step("unbind", lambda: _write_sysfs(
-                    os.path.join(drvdir, "unbind"), GPU_BDF + "\n"))
+                    unbind_file, GPU_BDF + "\n"))
+                unbound_by_us = True
                 step("wait_unbind", lambda: _wait_until(
                     lambda: not os.path.islink(os.path.join(devdir,
                                                             "driver")),
@@ -946,6 +983,7 @@ def gpu_reset():
                     "xe driver reappeared before reset_subordinate; aborting",
                     steps=steps)
             step("reset_subordinate", lambda: _write_sysfs(reset_file, "1\n"))
+            reset_done = True
             step("settle", lambda: time.sleep(GPU_RESET_SETTLE))
             step("bind", lambda: _bind_with_retry(drvdir, devdir, 10.0))
             step("wait_bind", lambda: _wait_until(
@@ -960,6 +998,52 @@ def gpu_reset():
                 raise GpuError("GPU did not return with xe bound",
                                steps=steps)
         except Exception as e:
+            with _GPU_STATE_LOCK:
+                stuck = _GPU_STUCK
+            if unbound_by_us and not reset_done and not stuck:
+                # We unbound xe but the bus reset definitely did not start.
+                # Put the driver back rather than leaving the GPU unbound.
+                # A stuck/timed-out write is left alone: the bus state is
+                # uncertain and the 504 contract says power-cycle.
+                driver = os.path.join(devdir, "driver")
+
+                def bound_to_xe():
+                    try:
+                        return (os.path.basename(os.readlink(driver))
+                                == "xe")
+                    except OSError:
+                        return False
+
+                t0 = time.monotonic()
+                if bound_to_xe():
+                    steps.append({"step": "rollback_bind", "ok": True,
+                                  "ms": 0,
+                                  "detail": "already bound to xe"})
+                elif os.path.islink(driver):
+                    try:
+                        other = os.path.basename(os.readlink(driver))
+                    except OSError:
+                        other = "unknown"
+                    steps.append({"step": "rollback_bind", "ok": False,
+                                  "ms": 0,
+                                  "error": f"driver link points to "
+                                           f"{other}, not xe"})
+                else:
+                    try:
+                        detail = _bind_with_retry(drvdir, devdir, 5.0)
+                        remaining = max(0.1, 5.0 -
+                                        (time.monotonic() - t0))
+                        _wait_until(bound_to_xe, remaining,
+                                    "xe rollback bind")
+                        steps.append({
+                            "step": "rollback_bind", "ok": True,
+                            "ms": round((time.monotonic() - t0) * 1000),
+                            "detail": detail})
+                    except Exception as re:
+                        steps.append({
+                            "step": "rollback_bind", "ok": False,
+                            "error": str(re),
+                            "ms": round((time.monotonic() - t0) * 1000)})
             if isinstance(e, (GpuError, GpuRefused)) and not e.steps:
                 e.steps = steps
             audit("gpu_reset", GPU_BDF, ok=False, error=str(e),
@@ -1024,6 +1108,7 @@ def gpu_reset_with_timeout():
 
 ROUTES = [
     (re.compile(r"^/health$"), "GET", "health"),
+    (re.compile(r"^/capabilities$"), "GET", "capabilities"),
     (re.compile(r"^/audit$"), "GET", "audit"),
     (re.compile(r"^/gpu/status$"), "GET", "gpu_status"),
     (re.compile(r"^/gpu/reset$"), "POST", "gpu_reset"),
@@ -1102,8 +1187,101 @@ def resolve_dev(token):
     return dev
 
 
+def capabilities():
+    """Tokenless machine-readable capability manifest (capabilities/v1)."""
+    return {
+        "schema": SCHEMA,
+        "service": SERVICE,
+        "version": VERSION,
+        "description": ("Fixed control plane for optical drives and Intel Arc "
+                        "B580 wedge recovery; never reads media data or writes "
+                        "discs."),
+        "auth": {"required": False, "scheme": "none"},
+        "health": "/health",
+        "capabilities": [
+            {
+                "name": "optical_drives",
+                "summary": ("Inspect and control optical drives: trays, "
+                            "spindle speed and read-only SCSI commands."),
+                "actions": [
+                    "drive.list", "drive.status", "drive.disc",
+                    "drive.identity", "drive.health", "drive.profiles",
+                    "drive.speed.get", "drive.tray.open",
+                    "drive.tray.close", "drive.tray.cycle",
+                    "drive.speed.set", "drive.speed.probe", "drive.diag",
+                    "drive.usb_reset", "drive.recover", "drive.scsi_read",
+                ],
+                "endpoints": [
+                    "GET /drives", "GET /drive/{id}", "GET /drive/{id}/disc",
+                    "GET /drive/{id}/identity", "GET /drive/{id}/health",
+                    "GET /drive/{id}/profiles", "GET /drive/{id}/speed",
+                    "POST /drive/{id}/open", "POST /drive/{id}/close",
+                    "POST /drive/{id}/cycle", "POST /drive/{id}/speed",
+                    "POST /drive/{id}/speed/probe", "POST /drive/{id}/diag",
+                    "POST /drive/{id}/usb/reset",
+                    "POST /drive/{id}/recover", "POST /drive/{id}/scsi",
+                ],
+                "limits": {
+                    "drives": drv(),
+                    "pinned": bool(DRIVES),
+                    "device_selector": "srN, /dev/srN, or discovery index",
+                    "optical_block_major": OPTICAL_MAJOR,
+                    "presets_kbps": dict(PRESETS),
+                    "scsi_readonly_opcodes": [
+                        f"0x{op:02x}" for op in sorted(SCSI_READONLY)
+                    ],
+                    "scsi_response_max_bytes": 65536,
+                    "busy_guard": ("tray changes refused while another "
+                                   "process holds the drive"),
+                },
+            },
+            {
+                "name": "gpu_status",
+                "summary": ("Read-only PCI/DRM state of the fixed Intel Arc "
+                            "B580 target."),
+                "actions": ["gpu.status"],
+                "endpoints": ["GET /gpu/status"],
+                "limits": {
+                    "fixed_bdf": GPU_BDF,
+                    "fixed_root_port": GPU_ROOT_PORT,
+                    "expected_device": f"{GPU_VENDOR}:{GPU_DEVICE}",
+                    "read_only": True,
+                },
+            },
+            {
+                "name": "gpu_reset",
+                "summary": ("Fixed B580 wedge recovery: unbind xe, "
+                            "secondary-bus reset at the root port, rebind xe."),
+                "actions": ["gpu.reset"],
+                "endpoints": ["POST /gpu/reset"],
+                "limits": {
+                    "fixed_bdf": GPU_BDF,
+                    "fixed_root_port": GPU_ROOT_PORT,
+                    "expected_device": f"{GPU_VENDOR}:{GPU_DEVICE}",
+                    "single_flight": True,
+                    "in_progress": GPU_LOCK.locked(),
+                    "cooldown_s": GPU_RESET_COOLDOWN,
+                    "timeout_s": GPU_RESET_TIMEOUT,
+                    "settle_s": GPU_RESET_SETTLE,
+                    "requires_no_body": True,
+                    "caller_must_stop_gpu_workloads": True,
+                    "resets_whole_root_port_subtree": True,
+                },
+            },
+            {
+                "name": "audit",
+                "summary": ("Recent control actions in memory and on stdout "
+                            "(docker logs)."),
+                "actions": ["audit.list"],
+                "endpoints": ["GET /audit"],
+                "limits": {"max_entries": 500},
+            },
+        ],
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "agent-hardware-control-bridge/1.0"
+    server_version = f"{SERVICE}/{VERSION}"
 
     def log_message(self, fmt, *args):
         print("%s %s" % (self.address_string(), fmt % args), flush=True)
@@ -1187,8 +1365,14 @@ class Handler(BaseHTTPRequestHandler):
     # --- endpoints ---------------------------------------------------------
 
     def h_health(self, m):
-        return self._send(200, {"ok": True, "drives": drv(),
+        return self._send(200, {"ok": True, "service": SERVICE,
+                                "version": VERSION,
+                                "capabilities": "/capabilities",
+                                "drives": drv(),
                                 "pinned": bool(DRIVES)})
+
+    def h_capabilities(self, m):
+        return self._send(200, capabilities())
 
     def h_gpu_status(self, m):
         return self._send(200, gpu_status())
@@ -1379,9 +1563,16 @@ def main():
           f"drives={drv()}", flush=True)
     try:
         st = gpu_status()
-        if st.get("present") and not st.get("bound"):
-            print("warning: GPU present but not bound to xe; a reset may be "
-                  "needed", flush=True)
+        if st.get("present"):
+            bad = [k for k, ok in st.get("sysfs_writable", {}).items()
+                   if not ok]
+            if bad:
+                print("warning: GPU sysfs paths not writable in container: "
+                      f"{', '.join(bad)}; check compose sysfs bind mounts",
+                      flush=True)
+            if not st.get("bound"):
+                print("warning: GPU present but not bound to xe; a reset may "
+                      "be needed", flush=True)
     except Exception:
         pass
     srv.serve_forever()

@@ -58,14 +58,17 @@ POST /gpu/reset      unbind xe -> reset_subordinate -> sleep 2 -> bind xe
 
 1. checks that `0000:0a:00.0` is under root port `0000:00:03.1` and reports
    `vendor:device` `0x8086:0xe20b`;
-2. unbinds `0000:0a:00.0` from `xe` (if bound) and waits for the driver link
+2. verifies the `unbind`, `bind` and `reset_subordinate` sysfs attributes are
+   actually writable in the container (`412 config_error` before any write if
+   one is missing or on a read-only mount);
+3. unbinds `0000:0a:00.0` from `xe` (if bound) and waits for the driver link
    to clear;
-3. writes `1` to `/sys/bus/pci/devices/0000:00:03.1/reset_subordinate`;
-4. waits 2 s (`GPU_RESET_SETTLE`);
-5. binds `0000:0a:00.0` to `xe` (with bounded retries), waits for the driver
+4. writes `1` to `/sys/bus/pci/devices/0000:00:03.1/reset_subordinate`;
+5. waits 2 s (`GPU_RESET_SETTLE`);
+6. binds `0000:0a:00.0` to `xe` (with bounded retries), waits for the driver
    link and DRM nodes to appear, and verifies the device identity and `xe`
    binding;
-6. returns JSON with each step and final status, and writes a `gpu_reset`
+7. returns JSON with each step and final status, and writes a `gpu_reset`
    entry to `/audit`.
 
 The reset runs in a worker thread capped by `GPU_RESET_TIMEOUT` (default 90 s;
@@ -81,16 +84,18 @@ Response contract:
 | `200` | reset completed, `steps` + `status` | verify `zeInit`, restart GPU service |
 | `400` | request had a body or chunked `Transfer-Encoding` (reset not attempted) | send no body |
 | `409` `code=busy` | another reset is in progress (not stuck) | wait/retry; do **not** power-cycle |
-| `412` `code=config_error` / `identity_mismatch` / `sibling_driver` | wrong target/topology, unreadable identity, or another driver bound below the root port; nothing was written | fix compose/driver/config; do **not** power-cycle |
+| `412` `code=config_error` / `identity_mismatch` / `sibling_driver` | wrong target/topology, unreadable identity, another driver bound below the root port, or a required sysfs path missing/read-only; nothing was written | fix compose/driver/config; do **not** power-cycle |
 | `429` `code=cooldown` + `Retry-After` / `retry_after` | inside the 60 s cooldown (`GPU_RESET_COOLDOWN`) | wait the given seconds; do **not** power-cycle |
-| `500` `code=reset_failed` + `steps` | unbind/reset/bind/probe failed after starting | check dmesg; a full host power cycle is the fallback |
+| `500` `code=reset_failed` + `steps` | unbind/reset/bind/probe failed after starting; if failure came before the bus reset, `rollback_bind` restores `xe` | check dmesg; a full host power cycle is the fallback |
 | `504` `code=stuck` + partial `steps` | a kernel sysfs write did not return within `GPU_RESET_TIMEOUT`; `reset_stuck` is latched in `/gpu/status` and the lock stays held | full host power cycle (authoritative, even if the worker later completes) |
 
 `GET /gpu/status` exposes `reset_in_progress`, `reset_stuck`, `reset_step`,
 `reset_elapsed_s`, `last_reset_ago_s`, `cooldown_remaining_s`,
-`under_root_port` and `root_port_other_drivers` so a caller can distinguish
-"slow/in progress" from "stuck". A reset that straddles the timeout boundary
-may late-complete after a `504`; treat the `504` as authoritative and
+`under_root_port`, `root_port_other_drivers` and `sysfs_writable` (`unbind`,
+`bind`, `reset_subordinate`) so a caller can distinguish "slow/in progress"
+from "stuck" and spot an unwritable container mount before resetting. A reset
+that straddles the timeout boundary may late-complete after a `504`; treat the
+`504` as authoritative and
 power-cycle. Cooldown is measured from the end of the attempt; busy, cooldown
 and `412` refusals do not arm it.
 
@@ -101,9 +106,13 @@ Safety/lifecycle rules:
   PID namespaces. A reset wipes VRAM and all GPU contexts.
 - One reset at a time (in-process lock), and a 60 s cooldown
   (`GPU_RESET_COOLDOWN`) after an attempt starts. Busy, cooldown and
-  `412` refusals do not extend it; invalid/mismatched targets are refused
-  before any write and do not consume it. Cooldown, lock and stuck state are
-  in memory and reset if the container restarts.
+  `412` refusals do not extend it; invalid/mismatched targets and unwritable
+  sysfs paths are refused before any write and do not consume it. Cooldown,
+  lock and stuck state are in memory and reset if the container restarts.
+- All three sysfs attributes are preflight-opened for writing before `xe` is
+  unbound. If an error happens after unbind but before the bus reset, the
+  service best-effort rebinds `xe` (`rollback_bind`) instead of leaving the
+  GPU unbound.
 - `reset_subordinate` resets the **whole root-port subtree** — on this B580
   that is the card's PCIe switch, GPU and HDMI-audio function (`0000:0b:00.0`,
   currently unbound; no other devices live behind `0000:00:03.1`). The service
@@ -133,10 +142,10 @@ Safety/lifecycle rules:
   means a driver such as `snd_hda_intel` is bound to another function below
   the root port; the helper has no write access to other drivers, so unbind or
   blacklist that driver on the host (or retry after it is gone) before reset.
-- The reset path is **not** exercised by `smoke.sh` (it is real hardware). No
-  live reset has been run through this service yet; the first one should be
-  supervised with the GPU idle and `dmesg` open, and the power-cycle fallback
-  available. The code path itself is covered by a simulated sysfs test.
+- The reset path is **not** exercised by `smoke.sh` (it is real hardware).
+  `python3 -m unittest discover -s tests` covers the reset path against a
+  simulated sysfs tree. Live resets should be supervised with the GPU idle and
+  `dmesg` open, and the power-cycle fallback available.
 - `audit` entries are kept in memory (last 500) **and** printed as one JSON
   line (`audit {...}`) to stdout so Docker logs retain them across restarts.
 
@@ -146,7 +155,8 @@ All responses are JSON. There is no authentication: no token or header is
 needed or checked.
 
 ```
-GET  /health                    liveness + configured drives
+GET  /health                    liveness + configured drives (+ service/version/capabilities link)
+GET  /capabilities              tokenless capabilities/v1 manifest (actions, endpoints, limits)
 GET  /drives                    tray state + capacity for every drive
 GET  /drive/{n}                 same, one drive
 GET  /drive/{n}/disc            media type, ADIP/media ID, region + CSS flag
@@ -168,6 +178,40 @@ GET  /audit                     last 500 actions, with timestamps
 `{n}` is either a drive name (`sr0`, `/dev/sr0`) or an index into the current
 list (0, 1, …). The service re-discovers `/dev/sr*` on every request, so a drive
 added later needs no redeploy — as long as the device cgroup allows major 11.
+
+### Capability discovery
+
+`GET /capabilities` returns a tokenless `capabilities/v1` manifest for agents:
+
+```json
+{
+  "schema": "capabilities/v1",
+  "service": "agent-hardware-control-bridge",
+  "version": "1.1.0",
+  "auth": {"required": false, "scheme": "none"},
+  "health": "/health",
+  "capabilities": [
+    {"name": "optical_drives", "actions": ["drive.tray.open", "..."],
+     "endpoints": ["GET /drives", "..."],
+     "limits": {"drives": ["/dev/sr0"], "pinned": false,
+                "optical_block_major": 11, "presets_kbps": {"dvd4x": 5540}}},
+    {"name": "gpu_status", "endpoints": ["GET /gpu/status"],
+     "limits": {"fixed_bdf": "0000:0a:00.0",
+                "fixed_root_port": "0000:00:03.1",
+                "expected_device": "0x8086:0xe20b"}},
+    {"name": "gpu_reset", "endpoints": ["POST /gpu/reset"],
+     "limits": {"fixed_bdf": "0000:0a:00.0", "single_flight": true,
+                "cooldown_s": 60.0, "timeout_s": 90.0,
+                "caller_must_stop_gpu_workloads": true}},
+    {"name": "audit", "endpoints": ["GET /audit"],
+     "limits": {"max_entries": 500}}
+  ]
+}
+```
+
+Read it before acting; do not rely on a cached drive list or topology. `/health`
+still returns the original `{ok, drives, pinned}` keys and adds `service`,
+`version`, and a `capabilities` link.
 
 Every path is validated: it must be a block device whose major number is 11
 (optical). `/dev/sda1` is refused with a clear error, not an EPERM mystery.
@@ -238,7 +282,12 @@ attributes; the service never writes anything except `bind`/`unbind` and
 `reset_subordinate`.
 
 If a scoped sysfs bind is rejected by your Docker or Unraid version,
-`/sys:/sys:rw` works as a fallback but is even broader.
+`/sys:/sys:rw` works as a fallback but is even broader. Check
+`GET /gpu/status`: all three `sysfs_writable` entries must be `true` before a
+reset can start; `false` means that attribute is missing or not writable
+(for example `xe` is not loaded, or the container bind mount is missing or
+read-only) and `POST /gpu/reset` will refuse with `412 config_error` without
+unbinding `xe`.
 
 USB reset resolves the usbfs node from `/dev/srN` at call time and refuses any
 device that does not belong to an optical drive — so it can never reset the

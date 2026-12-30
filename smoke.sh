@@ -35,7 +35,7 @@ check() { # method path [body]
     esac
 }
 
-for p in /health /audit /drives /gpu/status; do check GET "$p"; done
+for p in /health /capabilities /audit /drives /gpu/status; do check GET "$p"; done
 for p in "" /disc /identity /health /profiles /speed; do
     check GET "/drive/$DEV$p"
 done
