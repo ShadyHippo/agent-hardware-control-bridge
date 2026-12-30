@@ -4,7 +4,9 @@
 # Copy to compose.yaml (gitignored), then:
 #     docker compose up -d
 #
-# Reachable from other containers on the same Docker network as
+# There is NO authentication: every endpoint is open to anything that can reach
+# the service. Keep it on the trusted internal Docker network only and never
+# publish port 9000. Reachable from other containers on that network as
 # http://agent-hardware-control-bridge:9000 - no published ports.
 
 services:
@@ -52,10 +54,6 @@ services:
       - SYS_ADMIN        # reset_subordinate_store() checks CAP_SYS_ADMIN
 
     environment:
-      # Shared secret; send it as the X-Optical-Token header. REQUIRED for
-      # POST /gpu/reset (fail-closed: 503 auth_required when empty). When set,
-      # every endpoint requires it.
-      OPTICAL_TOKEN: "${OPTICAL_TOKEN:-}"
       # Optional pin. Empty = auto-discover /dev/sr* on every request, which
       # is what you want if you might add drives.
       DRIVES: "${DRIVES:-}"

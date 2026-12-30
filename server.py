@@ -26,7 +26,6 @@ control plane.
 
 import ctypes
 import errno
-import hmac
 import fcntl
 import json
 import os
@@ -44,7 +43,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # drives are added later.
 DRIVES = [d.strip() for d in os.environ.get("DRIVES", "").split(",")
           if d.strip()]
-TOKEN = os.environ.get("OPTICAL_TOKEN", "").strip()
 LISTEN = os.environ.get("LISTEN", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "9000"))
 
@@ -1120,12 +1118,6 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _auth_ok(self):
-        if not TOKEN:
-            return True
-        return hmac.compare_digest(self.headers.get("X-Optical-Token", ""),
-                                   TOKEN)
-
     def _json_body(self, cap=8192):
         n = int(self.headers.get("Content-Length") or 0)
         if n > cap:
@@ -1134,8 +1126,6 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(raw or b"{}")
 
     def _route(self, method):
-        if not self._auth_ok():
-            return self._send(401, {"error": "bad or missing X-Optical-Token"})
         if not REQ_LIMIT.acquire(blocking=False):
             return self._send(429, {"error": "busy; try again"})
         try:
@@ -1198,16 +1188,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def h_health(self, m):
         return self._send(200, {"ok": True, "drives": drv(),
-                                "pinned": bool(DRIVES), "auth": bool(TOKEN)})
+                                "pinned": bool(DRIVES)})
 
     def h_gpu_status(self, m):
         return self._send(200, gpu_status())
 
     def h_gpu_reset(self, m):
-        if not TOKEN:
-            return self._send(503, {
-                "error": "GPU reset disabled: OPTICAL_TOKEN is not set",
-                "code": "auth_required"})
         if self.headers.get("Transfer-Encoding"):
             return self._send(400, {
                 "error": "chunked body not supported"},
@@ -1390,7 +1376,7 @@ def main():
         raise SystemExit(f"missing handlers: {missing}")
     srv = ThreadingHTTPServer((LISTEN, PORT), Handler)
     print(f"agent-hardware-control-bridge listening on {LISTEN}:{PORT} "
-          f"drives={drv()} auth={'on' if TOKEN else 'off'}", flush=True)
+          f"drives={drv()}", flush=True)
     try:
         st = gpu_status()
         if st.get("present") and not st.get("bound"):

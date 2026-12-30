@@ -20,9 +20,15 @@ The service was previously named `optical-control`; it was renamed to
 `agent-hardware-control-bridge` when the fixed GPU recovery endpoint was added.
 The old GitHub repo URL and GHCR image (`ghcr.io/shadyhippo/optical-control`)
 may still resolve as a compatibility fallback, but new deployments should use
-`agent-hardware-control-bridge`. The token environment variable
-(`OPTICAL_TOKEN`) and header (`X-Optical-Token`) keep their original names for
-backward compatibility.
+`agent-hardware-control-bridge`.
+
+## Trusted internal network only
+
+This service has **no authentication**. Every endpoint, including
+`POST /gpu/reset`, is callable without a token or header by anything that can
+reach the container. It is designed for a trusted internal Docker network:
+keep it there, never publish port 9000, and do not expose it to untrusted
+networks.
 
 ## Why it exists (optical drives)
 
@@ -48,9 +54,7 @@ GET  /gpu/status     read-only PCI/DRM state of the B580
 POST /gpu/reset      unbind xe -> reset_subordinate -> sleep 2 -> bind xe
 ```
 
-`POST /gpu/reset` takes no arguments or body and **requires `OPTICAL_TOKEN`**
-to be set in the environment (fail closed: without a configured token it
-returns 503 `auth_required`; send the token as `X-Optical-Token`). It:
+`POST /gpu/reset` takes no arguments or body. It:
 
 1. checks that `0000:0a:00.0` is under root port `0000:00:03.1` and reports
    `vendor:device` `0x8086:0xe20b`;
@@ -75,21 +79,20 @@ Response contract:
 | Code | Meaning | Caller action |
 |---|---|---|
 | `200` | reset completed, `steps` + `status` | verify `zeInit`, restart GPU service |
-| `401` | `OPTICAL_TOKEN` is set and the header is missing/wrong | fix caller config; do **not** power-cycle |
+| `400` | request had a body or chunked `Transfer-Encoding` (reset not attempted) | send no body |
 | `409` `code=busy` | another reset is in progress (not stuck) | wait/retry; do **not** power-cycle |
 | `412` `code=config_error` / `identity_mismatch` / `sibling_driver` | wrong target/topology, unreadable identity, or another driver bound below the root port; nothing was written | fix compose/driver/config; do **not** power-cycle |
 | `429` `code=cooldown` + `Retry-After` / `retry_after` | inside the 60 s cooldown (`GPU_RESET_COOLDOWN`) | wait the given seconds; do **not** power-cycle |
 | `500` `code=reset_failed` + `steps` | unbind/reset/bind/probe failed after starting | check dmesg; a full host power cycle is the fallback |
 | `504` `code=stuck` + partial `steps` | a kernel sysfs write did not return within `GPU_RESET_TIMEOUT`; `reset_stuck` is latched in `/gpu/status` and the lock stays held | full host power cycle (authoritative, even if the worker later completes) |
-| `503` `code=auth_required` | `OPTICAL_TOKEN` not configured (reset is disabled) | configure token; do **not** power-cycle |
 
 `GET /gpu/status` exposes `reset_in_progress`, `reset_stuck`, `reset_step`,
 `reset_elapsed_s`, `last_reset_ago_s`, `cooldown_remaining_s`,
 `under_root_port` and `root_port_other_drivers` so a caller can distinguish
 "slow/in progress" from "stuck". A reset that straddles the timeout boundary
 may late-complete after a `504`; treat the `504` as authoritative and
-power-cycle. Cooldown is measured from the end of the attempt; busy, cooldown,
-auth and `412` refusals do not arm it.
+power-cycle. Cooldown is measured from the end of the attempt; busy, cooldown
+and `412` refusals do not arm it.
 
 Safety/lifecycle rules:
 
@@ -97,7 +100,7 @@ Safety/lifecycle rules:
   OpenVINO process). The helper cannot see processes in other containers'
   PID namespaces. A reset wipes VRAM and all GPU contexts.
 - One reset at a time (in-process lock), and a 60 s cooldown
-  (`GPU_RESET_COOLDOWN`) after an attempt starts. Busy, cooldown, auth and
+  (`GPU_RESET_COOLDOWN`) after an attempt starts. Busy, cooldown and
   `412` refusals do not extend it; invalid/mismatched targets are refused
   before any write and do not consume it. Cooldown, lock and stuck state are
   in memory and reset if the container restarts.
@@ -136,13 +139,11 @@ Safety/lifecycle rules:
   available. The code path itself is covered by a simulated sysfs test.
 - `audit` entries are kept in memory (last 500) **and** printed as one JSON
   line (`audit {...}`) to stdout so Docker logs retain them across restarts.
-  Tokens are never logged.
 
 ## API
 
-All responses are JSON. If `OPTICAL_TOKEN` is set, send it as the
-`X-Optical-Token: <token>` header (these legacy names are kept for
-compatibility with existing deployments).
+All responses are JSON. There is no authentication: no token or header is
+needed or checked.
 
 ```
 GET  /health                    liveness + configured drives
@@ -184,8 +185,7 @@ curl -s -XPOST http://agent-hardware-control-bridge:9000/drive/1/speed -d '{"kbp
 curl -s http://agent-hardware-control-bridge:9000/drive/0/disc
 
 curl -s http://agent-hardware-control-bridge:9000/gpu/status
-curl -s -XPOST -H "X-Optical-Token: $OPTICAL_TOKEN" \
-  http://agent-hardware-control-bridge:9000/gpu/reset
+curl -s -XPOST http://agent-hardware-control-bridge:9000/gpu/reset
 ```
 
 ## Permissions
@@ -230,9 +230,9 @@ to read vendor/device/driver/power/reset_method and `/sys/bus/pci/devices/
 `CAP_SYS_ADMIN` is broad**: a compromised process inside this container could
 mount/remount sysfs and exceed the two scoped binds. The directory binds reduce
 what the service's fixed code path can touch; they are not a hard containment
-boundary against a compromised process. Keep this container on the internal
-Docker network, set `OPTICAL_TOKEN` (required for `POST /gpu/reset`), keep the
-code minimal, and do not give it the Docker socket. The rw driver directory
+boundary against a compromised process. Keep this container on a trusted
+internal Docker network with no published ports, keep the code minimal, and do
+not give it the Docker socket. The rw driver directory
 also contains `new_id`/`remove_id`, and the root-port directory contains other
 attributes; the service never writes anything except `bind`/`unbind` and
 `reset_subordinate`.
@@ -253,7 +253,11 @@ the devices this container already has, nothing else.
 ## Building
 
 ```sh
-buildah bud -t ghcr.io/shadyhippo/agent-hardware-control-bridge:latest .
+SHA=$(git rev-parse HEAD)
+buildah bud \
+  -t "ghcr.io/shadyhippo/agent-hardware-control-bridge:${SHA}" \
+  -t ghcr.io/shadyhippo/agent-hardware-control-bridge:latest .
+buildah push "ghcr.io/shadyhippo/agent-hardware-control-bridge:${SHA}"
 buildah push ghcr.io/shadyhippo/agent-hardware-control-bridge:latest
 ```
 
