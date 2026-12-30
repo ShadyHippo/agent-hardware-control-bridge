@@ -112,7 +112,8 @@ Safety/lifecycle rules:
 - All three sysfs attributes are preflight-opened for writing before `xe` is
   unbound. If an error happens after unbind but before the bus reset, the
   service best-effort rebinds `xe` (`rollback_bind`) instead of leaving the
-  GPU unbound.
+  GPU unbound. A stuck/timed-out write is left alone: the bus state is
+  uncertain and the `504` contract requires a power cycle.
 - `reset_subordinate` resets the **whole root-port subtree** — on this B580
   that is the card's PCIe switch, GPU and HDMI-audio function (`0000:0b:00.0`,
   currently unbound; no other devices live behind `0000:00:03.1`). The service

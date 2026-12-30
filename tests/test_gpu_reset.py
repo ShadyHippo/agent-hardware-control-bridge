@@ -229,6 +229,49 @@ class GpuResetTest(unittest.TestCase):
         self.assertFalse(any(name == "bind" for name, _ in self.events))
         self.assertFalse(os.path.islink(driver))
 
+    def test_rollback_refuses_other_driver_link(self):
+        other = os.path.join(self.sysroot, "bus", "pci", "drivers", "other")
+        os.makedirs(other, exist_ok=True)
+        reset_path = os.path.realpath(
+            os.path.join(self.rootdev, "reset_subordinate"))
+        unbind = os.path.join(self.drvdir, "unbind")
+        driver = os.path.join(self.realdev, "driver")
+
+        def write(path, value):
+            self.events.append((os.path.basename(path), value.strip()))
+            if path == unbind:
+                self.orig_write(path, value)
+                os.unlink(driver)
+            elif os.path.realpath(path) == reset_path:
+                os.symlink(other, driver)
+                raise OSError(errno.EROFS, "Read-only file system", path)
+            else:
+                self.orig_write(path, value)
+
+        server._write_sysfs = write
+        port = self.serve()
+        code, body = self.request(port, "POST", "/gpu/reset")
+        self.assertEqual(code, 500)
+        names = [s["step"] for s in body["steps"]]
+        self.assertEqual(names, ["unbind", "wait_unbind",
+                                 "reset_subordinate", "rollback_bind"])
+        self.assertFalse(body["steps"][-1]["ok"])
+        self.assertIn("other, not xe", body["steps"][-1]["error"])
+        self.assertFalse(any(name == "bind" for name, _ in self.events))
+
+    def test_failure_after_bus_reset_does_not_rollback(self):
+        server._write_sysfs = self.fake_write()
+        port = self.serve()
+        with mock.patch.object(
+                server, "_bind_with_retry",
+                side_effect=OSError(errno.EIO, "bind failed")):
+            code, body = self.request(port, "POST", "/gpu/reset")
+        self.assertEqual(code, 500)
+        names = [s["step"] for s in body["steps"]]
+        self.assertEqual(names, ["unbind", "wait_unbind",
+                                 "reset_subordinate", "settle", "bind"])
+        self.assertNotIn("rollback_bind", names)
+
     def test_tokenless_reset_succeeds(self):
         server._write_sysfs = self.fake_write()
         port = self.serve()
