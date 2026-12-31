@@ -5,14 +5,17 @@ LABEL org.opencontainers.image.title="agent-hardware-control-bridge" \
       org.opencontainers.image.description="Small safe hardware API for optical drives and Intel Arc B580 GPU wedge reset"
 
 # Deliberately tiny: stdlib only, no compilers, no shells in the request path.
+# PCI config access (ReBAR restore) is implemented with pread/pwrite against
+# sysfs, so no pciutils/setpci package is required.
 WORKDIR /app
 COPY server.py /app/server.py
+RUN mkdir -p /var/lib/agent-hardware-control-bridge
 
-# Runs as root only because the device nodes are root:root. The container is
-# given four device nodes and nothing else - no doughnut, no host paths.
+# Runs as root because device/config/sysfs attributes are root-owned. The
+# compose file is read_only:true with only /dev, PCI sysfs and the state
+# volume mounted; there is no docker socket and no request-supplied path.
 USER root
 
-ENV DRIVES=/dev/sr0,/dev/sr1,/dev/sr2,/dev/sr3
 ENV LISTEN=0.0.0.0
 ENV PORT=9000
 

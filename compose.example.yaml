@@ -1,5 +1,5 @@
 # agent-hardware-control-bridge - small safe hardware API for the optical
-# drives and the Intel Arc B580 (fixed GPU wedge reset).
+# drives and the Intel Arc B580 (dynamic BDF + tiered live recovery).
 #
 # Copy to compose.yaml (gitignored), then:
 #     docker compose up -d
@@ -26,29 +26,39 @@ services:
     # devices (major 11) and usbfs (char 189). Array disks, the boot flash and
     # pooled devices are all major 8 and are refused by the kernel.
     #
-    # For GPU reset the service needs writes to exactly two sysfs directories:
-    # unbind/bind on the xe driver and reset_subordinate on the B580's CPU root
-    # port. Bind-mount only those two; the rest of /sys stays read-only.
-    # If a scoped sysfs bind is rejected on your Docker/Unraid version,
-    # replace the two sysfs lines with "/sys:/sys:rw".
+    # Dynamic BDF discovery and root-port remove/rescan need writable PCI sysfs.
+    # Two mounts are required because /sys/bus/pci/devices/* are symlinks into
+    # /sys/devices/pci0000:00/...:
+    #   /sys/bus/pci              -> drivers/xe bind/unbind, rescan, bus attrs
+    #   /sys/devices/pci0000:00   -> device config/resource/remove/reset attrs
+    # This is broader than the old fixed two-directory binds (CAP_SYS_ADMIN is
+    # already broad); keep the sidecar on the trusted Docker network only.
+    # If your Docker/Unraid rejects these submounts, use "/sys:/sys:rw" as the
+    # broader fallback. The code only writes fixed attributes for the B580
+    # root-port subtree and its discovered BDF.
     volumes:
       - type: bind
         source: /dev
         target: /dev
-      # Long syntax is required here: the PCI BDF contains colons, which the
-      # short "src:dst:mode" form cannot parse.
       - type: bind
-        source: /sys/bus/pci/drivers/xe
-        target: /sys/bus/pci/drivers/xe
+        source: /sys/bus/pci
+        target: /sys/bus/pci
         read_only: false
       - type: bind
-        source: /sys/bus/pci/devices/0000:00:03.1
-        target: /sys/bus/pci/devices/0000:00:03.1
+        source: /sys/devices/pci0000:00
+        target: /sys/devices/pci0000:00
         read_only: false
+      # Persistent cooldown/blocked state survives sidecar restarts. Do not use
+      # /tmp (tmpfs) for this: the container root is read-only, and anti-thrash
+      # state must survive container restarts.
+      - type: volume
+        source: agent-hardware-control-bridge-state
+        target: /var/lib/agent-hardware-control-bridge
 
     device_cgroup_rules:
       - "b 11:* rwm"     # optical block devices only
       - "c 189:* rwm"    # usbfs, for USBDEVFS_RESET
+      # GPU status only stats /dev/dri char nodes; sidecar does not open DRM.
 
     cap_add:
       - SYS_RAWIO        # raw SCSI to the devices above; without it the kernel
@@ -59,11 +69,18 @@ services:
       # Optional pin. Empty = auto-discover /dev/sr* on every request, which
       # is what you want if you might add drives.
       DRIVES: "${DRIVES:-}"
-      # Fixed GPU reset target (defaults are the B580 on 0000:00:03.1).
-      GPU_BDF: "${GPU_BDF:-0000:0a:00.0}"
+      # GPU is discovered by PCI ID 8086:e20b under the dedicated root port.
+      # GPU_BDF is an OPTIONAL expected/pin value only; leave empty for dynamic
+      # BDF discovery. A pin allows one recovery that moves the BDF, then
+      # reports pin_mismatch/blocks the next recovery until updated, and cannot
+      # recover a missing/unreadable GPU.
+      GPU_BDF: "${GPU_BDF:-}"
       GPU_ROOT_PORT: "${GPU_ROOT_PORT:-0000:00:03.1}"
       GPU_RESET_COOLDOWN: "${GPU_RESET_COOLDOWN:-60}"
-      GPU_RESET_TIMEOUT: "${GPU_RESET_TIMEOUT:-90}"
+      GPU_RESET_TIMEOUT: "${GPU_RESET_TIMEOUT:-180}"
+      GPU_MAX_FAILURES: "${GPU_MAX_FAILURES:-3}"
+      GPU_RESCAN_TIMEOUT: "${GPU_RESCAN_TIMEOUT:-20}"
+      GPU_STATE_DIR: /var/lib/agent-hardware-control-bridge
 
     security_opt:
       - no-new-privileges:true
@@ -80,3 +97,6 @@ networks:
     # reach it by name. `docker network ls` to find it.
     external: true
     name: ${CONTROL_NETWORK:-codecontainer_default}
+
+volumes:
+  agent-hardware-control-bridge-state:
